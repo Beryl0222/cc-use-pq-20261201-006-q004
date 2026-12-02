@@ -137,11 +137,22 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
   if (request.method === "GET" && collection === "runs" && segment === "reviews" && count === 4) {
     return queue(url, service, key);
   }
+  if (request.method === "GET" && collection === "templates" && count === 2) {
+    return reply({ templates: service.listTemplates() });
+  }
+  if (request.method === "GET" && (collection === "scopes" || collection === "approvals") && count === 2) {
+    return reply({ scopes: service.listScopes() });
+  }
   noQuery(url);
+  if (request.method === "POST" && count === 3 && collection === "templates" && key === "impact") {
+    return reply(service.templateImpact(await body(request, false)));
+  }
   if (request.method === "POST" && count === 2) {
     switch (collection) {
       case "layouts":
         return registered(service.registerLayout(await body(request, false)));
+      case "templates":
+        return registered(service.registerTemplate(await body(request, false)));
       case "suites":
         return registered(service.registerSuite(await body(request, false)));
       case "qualifications":
@@ -155,12 +166,28 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
       case "reviews":
         return registered(service.submitReview(await body(request, false)));
       case "profiles":
+      case "device-profiles":
         return reply(service.profile(await body(request, false)));
+      case "traces":
+      case "trace":
+      case "forensics":
+      case "audits":
+      case "audit":
+        return reply(service.trace(await body(request, false)));
+      case "template-impacts":
+      case "template-diffs":
+        return reply(service.templateImpact(await body(request, false)));
+      case "scopes":
+      case "approvals":
+        return registered(service.registerScope(await body(request, false)));
     }
   }
   if (request.method === "GET") {
     if (collection === "layouts" && count === 4) {
       return reply(service.layout(key, decimal(segment, "revision", 1, 2_147_483_647)));
+    }
+    if (collection === "templates" && count === 4) {
+      return reply(service.template(key, decimal(segment, "revision", 1, 2_147_483_647)));
     }
     if (collection === "runs" && segment === "pages" && count === 5) {
       return reply(service.page(key, item));
@@ -173,6 +200,9 @@ async function route(request: IncomingMessage, service: Workbench): Promise<Repl
           return reply(service.qualification(key));
         case "runs":
           return reply(service.run(key));
+        case "scopes":
+        case "approvals":
+          return reply(service.scope(key));
       }
     }
   }

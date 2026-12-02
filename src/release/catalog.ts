@@ -18,6 +18,8 @@ export interface Activation {
   layout: LayoutRef;
   generation: number;
   certificate: string;
+  /** 可选的主管投产范围标识；提供时必须与证明和版式匹配。 */
+  scope?: string;
 }
 
 export function readCertificate(value: unknown): string {
@@ -28,12 +30,19 @@ export function readCertificate(value: unknown): string {
 }
 
 export function readActivation(value: unknown): Activation {
-  const row = object(value, "activation", ["layout", "generation", "certificate"]);
-  return {
+  const row = object(value, "activation", ["layout", "generation", "certificate", "scope"]);
+  const result: Activation = {
     layout: readRef(row.layout),
     generation: integer(row.generation, "generation", 0, Number.MAX_SAFE_INTEGER - 1),
     certificate: readCertificate(row.certificate),
   };
+  if (row.scope !== undefined) {
+    if (typeof row.scope !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(row.scope)) {
+      reject("scope 应为 1 至 64 位的标识");
+    }
+    result.scope = row.scope;
+  }
+  return result;
 }
 
 export function getLayout(layouts: ReadonlyMap<string, Layout>, ref: LayoutRef): Layout {

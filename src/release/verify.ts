@@ -2,7 +2,11 @@ import { digest } from "../contract.js";
 import type { DecisionKind, QuestionResult, ReviewReason } from "../operator/decision.js";
 import { planPages, runPage } from "../operator/execute.js";
 import type { Budget, KernelRequest, PageResult } from "../operator/execute.js";
+import { evaluateDeviceConditions } from "../operator/devices.js";
+import type { DeviceBudget, DeviceCondition } from "../operator/devices.js";
 import type { Layout, LayoutRef } from "../operator/layout.js";
+import { templateManifest } from "./templates.js";
+import type { TemplateManifestEntry } from "./templates.js";
 import { GROUPS, LABELS } from "./suite.js";
 import type { Group, Label, Suite, SuiteSummary } from "./suite.js";
 
@@ -45,6 +49,10 @@ export interface Qualification {
   blockers: string[];
   examples: Disagreement[];
   certificate: string;
+  /** 版式引用的全部权重模板及其精确摘要；证明与模板版本内容绑定。 */
+  templates: TemplateManifestEntry[];
+  /** 两类（或多类）设备在同一批稀疏/密集页上的可执行条件。 */
+  devices: DeviceCondition[];
 }
 
 function emptyGroup(): GroupResult {
@@ -150,12 +158,18 @@ export function qualify(
   layout: Layout,
   kernel: KernelRequest,
   budget: Readonly<Budget>,
+  devices?: readonly DeviceBudget[],
 ): Qualification {
   const pages = suite.samples.map(sample => sample.page);
   const reference = planPages(layout, pages, "sparse", budget);
   const candidate = planPages(layout, pages, kernel, budget);
   const additionalPaths = kernel === "auto" ? ["integral", "striped"] as const : [];
   const alternates = additionalPaths.map(path => planPages(layout, pages, path, budget));
+  const deviceConditions = evaluateDeviceConditions(
+    layout,
+    pages,
+    devices && devices.length ? devices : [{ id: "service", ...budget }],
+  );
   const groups: Record<Group, GroupResult> = {
     clean: emptyGroup(),
     offset: emptyGroup(),
@@ -201,6 +215,8 @@ export function qualify(
     passed: blockers.length === 0,
     blockers,
     examples,
+    templates: templateManifest(layout),
+    devices: deviceConditions,
   };
   return { ...verified, certificate: digest(verified) };
 }

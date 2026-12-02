@@ -9,6 +9,7 @@ import { checkAlignment } from "./layout.js";
 import type { Layout, Page } from "./layout.js";
 import { planStripes, stripePool } from "./stripes.js";
 import type { StripePlan } from "./stripes.js";
+import { planWeightedStripes, runMixedPage } from "./weightedRun.js";
 
 export const KERNELS = ["auto", "sparse", "integral", "striped"] as const;
 export type KernelRequest = typeof KERNELS[number];
@@ -56,7 +57,9 @@ function choosePlan(page: Page, data: PageGeometry, request: KernelRequest, budg
     available.push({ kernel: "integral", scratchBytes: data.integralBytes, reservedVisits: data.integralVisits });
   }
   if (request === "auto" || request === "striped") {
-    const stripes = planStripes(page, data, budget.scratchBytes);
+    const stripes = data.hasWeighted
+      ? planWeightedStripes(page, data, budget.scratchBytes)
+      : planStripes(page, data, budget.scratchBytes);
     if (stripes) {
       available.push({
         kernel: "striped",
@@ -105,6 +108,9 @@ function pooler(plan: PagePlan): (window: Window) => WindowPool {
 }
 
 export function runPage(layout: Layout, plan: PagePlan): PageResult {
+  if (plan.data.hasWeighted) {
+    return runMixedPage(layout, plan);
+  }
   const pool = pooler(plan);
   const questions = layout.questions.map((question, index) => {
     const choices = question.choices.map((choice, position) => {

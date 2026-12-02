@@ -1,6 +1,8 @@
 import { ContractError, digest } from "../contract.js";
 import { planPages, runPage } from "./execute.js";
 import type { Budget, KernelRequest, PageResult } from "./execute.js";
+import { evaluateDeviceConditions } from "./devices.js";
+import type { DeviceBudget, DeviceCondition } from "./devices.js";
 import type { Layout, Page } from "./layout.js";
 
 interface PageCost {
@@ -25,6 +27,8 @@ export interface Profile {
   budget: Budget;
   referenceAvailable: boolean;
   rows: ProfileRow[];
+  /** 多设备类在同一批稀疏/密集页上的可执行条件。 */
+  devices: DeviceCondition[];
 }
 
 function experiment(
@@ -86,6 +90,7 @@ export function profile(
   layout: Layout,
   pages: Page[],
   budget: Readonly<Budget>,
+  devices?: readonly DeviceBudget[],
 ): Profile {
   const reference = experiment(layout, pages, "sparse", budget);
   const variants = [
@@ -101,10 +106,16 @@ export function profile(
         .map(([page]) => page);
     }
   }
+  const deviceConditions = evaluateDeviceConditions(
+    layout,
+    pages,
+    devices && devices.length ? devices : [{ id: "service", ...budget }],
+  );
   return {
     layout: { id: layout.id, revision: layout.revision, fingerprint: digest(layout) },
     budget: { ...budget },
     referenceAvailable: reference.row.available,
     rows: variants.map(variant => variant.row),
+    devices: deviceConditions,
   };
 }

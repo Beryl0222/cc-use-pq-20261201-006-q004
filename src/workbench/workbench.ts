@@ -1,15 +1,24 @@
-import { ContractError, conflict, digest, id, missing, object } from "../contract.js";
+import { ContractError, conflict, digest, id, integer, list, missing, object, reject } from "../contract.js";
 import { DEFAULT_BUDGET, readKernel } from "../operator/execute.js";
 import type { Budget } from "../operator/execute.js";
-import { layoutKey, readLayout, readRef } from "../operator/layout.js";
+import { checkAlignment, layoutKey, normalizeLayoutInput, readLayout, readPage, readRef } from "../operator/layout.js";
 import { profile } from "../operator/profile.js";
 import type { Layout } from "../operator/layout.js";
+import { normalizeDevices } from "../operator/devices.js";
+import { buildQuestionTrace } from "../operator/trace.js";
+import { analyzeTemplateImpact } from "../operator/impact.js";
+import { readWeightTemplate } from "../operator/weights.js";
+import type { WeightTemplateDef } from "../operator/weights.js";
 import { activate, getLayout, readActivation, readCertificate, releaseUsable } from "../release/catalog.js";
 import type { Release } from "../release/catalog.js";
 import { characterize, readSuite } from "../release/suite.js";
 import type { Suite, SuiteSummary } from "../release/suite.js";
 import { qualify } from "../release/verify.js";
 import type { Qualification } from "../release/verify.js";
+import { readTemplateRequest, resolveLayoutTemplateRefs, templateKey, templateManifest } from "../release/templates.js";
+import type { TemplateRecord } from "../release/templates.js";
+import { buildScopeRecord, checkAnnotations, readScopeRequest } from "../release/scopes.js";
+import type { ScopeRecord } from "../release/scopes.js";
 import { executeBatch, readPages, readRun, runHeader } from "./batch.js";
 import type { Run, RunHeader } from "./batch.js";
 import { replayRun } from "./replay.js";
@@ -28,7 +37,9 @@ type Event =
   | { type: "qualification"; report: Qualification }
   | { type: "release"; release: Release }
   | { type: "run"; run: Run }
-  | { type: "review"; review: ReviewInput };
+  | { type: "review"; review: ReviewInput }
+  | { type: "template"; template: TemplateRecord }
+  | { type: "scope"; scope: ScopeRecord };
 
 interface Change<T> {
   result: T;
@@ -44,6 +55,8 @@ export class Workbench {
   private readonly releases = new Map<string, Release[]>();
   private readonly runs = new Map<string, Run>();
   private readonly reviews = new Map<string, Map<string, ReviewInput>>();
+  private readonly templates = new Map<string, TemplateRecord>();
+  private readonly scopes = new Map<string, ScopeRecord>();
   private readonly journal: Journal<Event>;
   private readonly budget: Readonly<Budget>;
   private index = 0;
@@ -145,6 +158,21 @@ export class Workbench {
         this.reviews.set(review.run, entries);
         return;
       }
+      case "template": {
+        const key = templateKey(event.template);
+        if (this.templates.has(key)) {
+          this.broken("权重模板修订重复入账");
+        }
+        this.templates.set(key, event.template);
+        return;
+      }
+      case "scope": {
+        if (this.scopes.has(event.scope.id)) {
+          this.broken("投产范围重复入账");
+        }
+        this.scopes.set(event.scope.id, event.scope);
+        return;
+      }
       default:
         this.broken("无法识别记录类型");
     }
@@ -169,7 +197,10 @@ export class Workbench {
   }
 
   registerLayout(value: unknown): Registration<Layout> {
-    const layout = readLayout(value);
+    this.refresh();
+    const normalizedInput = normalizeLayoutInput(value);
+    const resolved = resolveLayoutTemplateRefs(normalizedInput, this.templates);
+    const layout = readLayout(resolved);
     return this.transact(() => {
       const current = this.layouts.get(layoutKey(layout));
       if (current && digest(current) !== digest(layout)) {
@@ -185,6 +216,181 @@ export class Workbench {
   layout(idValue: string, revision: number): Layout {
     this.refresh();
     return structuredClone(getLayout(this.layouts, readRef({ id: idValue, revision })));
+  }
+
+  registerTemplate(value: unknown): Registration<TemplateRecord> {
+    const record = readTemplateRequest(value);
+    return this.transact(() => {
+      const key = templateKey(record);
+      const current = this.templates.get(key);
+      if (current && current.fingerprint !== record.fingerprint) {
+        conflict("已登记模板修订内容不同");
+      }
+      return {
+        result: { data: current ?? record, replay: Boolean(current) },
+        event: current ? undefined : { type: "template", template: record },
+      };
+    });
+  }
+
+  template(idValue: string, revision: number): TemplateRecord {
+    this.refresh();
+    const revisionValue = integer(revision, "template.revision", 1, 2_147_483_647);
+    const record = this.templates.get(templateKey({ id: id(idValue, "template.id"), revision: revisionValue }));
+    if (!record) {
+      missing("未登记该权重模板修订");
+    }
+    return structuredClone(record);
+  }
+
+  listTemplates(): TemplateRecord[] {
+    this.refresh();
+    return [...this.templates.values()].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : a.revision - b.revision)
+      .map(record => structuredClone(record));
+  }
+
+  /** 模板小段权重更正后，核对所有平移实例在给定原图上的覆盖与质量变化。 */
+  templateImpact(value: unknown): unknown {
+    const row = object(value, "templateImpact", ["current", "candidate", "template", "base", "patch", "changes", "pages", "layouts"]);
+    this.refresh();
+    const current = this.resolveTemplateRef(row.current ?? row.base, "current");
+    let candidate: WeightTemplateDef;
+    if (row.candidate !== undefined || row.template !== undefined) {
+      candidate = readWeightTemplate(row.candidate ?? row.template, "candidate");
+    } else if (row.patch !== undefined || row.changes !== undefined) {
+      const patch = Array.isArray(row.patch) ? row.patch : row.changes;
+      const patched = this.applyPatch(current, patch, "patch");
+      candidate = patched;
+    } else {
+      reject("模板核对需要提供 candidate 完整模板或 patch 权重补丁");
+    }
+    const pages = row.pages === undefined ? [] : readPages(row.pages);
+    const layoutRefs = row.layouts === undefined ? null : (Array.isArray(row.layouts) ? row.layouts : []).map(item => readRef(item));
+    const layouts = [...this.layouts.values()];
+    return analyzeTemplateImpact({ layouts, current, candidate, pages, budget: this.budget, layoutRefs });
+  }
+
+  private resolveTemplateRef(value: unknown, path: string): WeightTemplateDef {
+    if (value && typeof value === "object" && !Array.isArray(value) && Array.isArray((value as Record<string, unknown>).weights)) {
+      return readWeightTemplate(value, path);
+    }
+    const ref = readRef(value);
+    const record = this.templates.get(templateKey(ref));
+    if (!record) {
+      missing("模板核对引用了未登记的权重模板修订");
+    }
+    return { id: record.id, revision: record.revision, width: record.width, height: record.height, weights: [...record.weights] };
+  }
+
+  private applyPatch(base: WeightTemplateDef, patchValue: unknown, path: string): WeightTemplateDef {
+    const entries = list(patchValue, path, 0, base.width * base.height);
+    const weights = [...base.weights];
+    const seen = new Set<number>();
+    for (const [index, item] of entries.entries()) {
+      const change = object(item, `${path}[${index}]`, ["x", "y", "weight"]);
+      const x = integer(change.x, `${path}[${index}].x`, 0, base.width - 1);
+      const y = integer(change.y, `${path}[${index}].y`, 0, base.height - 1);
+      const weight = integer(change.weight, `${path}[${index}].weight`, 0, 65_535);
+      const cellIndex = y * base.width + x;
+      if (seen.has(cellIndex)) {
+        conflict(`${path} 对同一模板像素重复修改`);
+      }
+      seen.add(cellIndex);
+      weights[cellIndex] = weight;
+    }
+    return { ...base, weights };
+  }
+
+  /** 从被判复核的题反查取证：必须随请求提供原始热图，服务端不持久化张量。 */
+  trace(value: unknown): unknown {
+    const raw = (value ?? {}) as Record<string, unknown>;
+    // 兼容 runId/pageId/questionId/image|source|tensor 等常见报文命名。
+    const imageCandidate = raw.image ?? raw.source ?? raw.tensor
+      ?? (raw.page && typeof raw.page === "object" && !Array.isArray(raw.page) ? raw.page : undefined);
+    const pageIdCandidate = raw.pageId ?? raw.pageRef
+      ?? (typeof raw.page === "string" ? raw.page : undefined);
+    const normalized = {
+      run: raw.run ?? raw.runId,
+      page: pageIdCandidate,
+      question: raw.question ?? raw.questionId,
+      layout: raw.layout ?? raw.layoutRef,
+      image: imageCandidate,
+    };
+    const row = object(normalized, "trace", ["run", "page", "question", "layout", "image"]);
+    const questionId = id(row.question, "question");
+    const image = readPage(row.image, "image");
+    this.refresh();
+    let layout: Layout;
+    let recorded = null;
+    let runRef: { id: string } | null = null;
+    if (row.run !== undefined) {
+      const runId = id(row.run, "run");
+      runRef = { id: runId };
+      const run = this.runs.get(runId);
+      if (!run) {
+        missing("未找到该批次");
+      }
+      layout = getLayout(this.layouts, run.layout);
+      const pageId = row.page === undefined ? image.id : id(row.page, "page");
+      const pageResult = run.pages.find(page => page.id === pageId);
+      if (!pageResult) {
+        missing("该批次下没有对应的页面证据");
+      }
+      recorded = pageResult.questions.find(question => question.id === questionId) ?? null;
+      if (!recorded) {
+        missing("该批次下没有对应的题目");
+      }
+    } else {
+      if (row.layout === undefined) {
+        reject("取证请求需要 run 或 layout 引用");
+      }
+      layout = getLayout(this.layouts, readRef(row.layout));
+    }
+    checkAlignment(layout, image);
+    const trace = buildQuestionTrace(layout, image, questionId, recorded);
+    return { ...trace, run: runRef ? { id: runRef.id } : null };
+  }
+
+  registerScope(value: unknown): Registration<ScopeRecord> {
+    const request = readScopeRequest(value);
+    return this.transact<Registration<ScopeRecord>>(() => {
+      const layout = getLayout(this.layouts, request.layout);
+      const report = this.reports.get(request.certificate);
+      if (!report) {
+        missing("未登记该投产范围所引用的校验证明");
+      }
+      if (!report.passed || report.certificate !== request.certificate
+          || layoutKey(report.layout) !== layoutKey(request.layout)) {
+        conflict("投产范围缺少匹配的通过证明");
+      }
+      if (digest(report.templates) !== digest(templateManifest(layout))) {
+        conflict("校验证明绑定的模板版本与当前版式不一致，模板改权重后旧资格不得沿用");
+      }
+      const check = checkAnnotations(layout, request.annotations, request.kernel, this.budget);
+      const record = buildScopeRecord(request, layout, check);
+      const current = this.scopes.get(request.id);
+      if (current) {
+        if (digest(current) !== digest(record)) {
+          conflict("投产范围标识已经指向其他内容");
+        }
+        return { result: { data: current, replay: true } };
+      }
+      return { result: { data: record, replay: false }, event: { type: "scope", scope: record } };
+    });
+  }
+
+  scope(scopeIdValue: string): ScopeRecord {
+    this.refresh();
+    const record = this.scopes.get(id(scopeIdValue, "scope"));
+    if (!record) {
+      missing("未登记该投产范围");
+    }
+    return structuredClone(record);
+  }
+
+  listScopes(): ScopeRecord[] {
+    this.refresh();
+    return [...this.scopes.values()].sort((a, b) => a.id < b.id ? -1 : 1).map(record => structuredClone(record));
   }
 
   registerSuite(value: unknown): Registration<SuiteSummary> {
@@ -212,16 +418,17 @@ export class Workbench {
   }
 
   verify(value: unknown): Registration<Qualification> {
-    const row = object(value, "qualification", ["suite", "kernel"]);
+    const row = object(value, "qualification", ["suite", "kernel", "devices"]);
     const suiteId = id(row.suite, "suite");
     const kernel = readKernel(row.kernel);
+    const devices = row.devices === undefined ? undefined : normalizeDevices(row.devices, this.budget);
     return this.transact(() => {
       const registered = this.suites.get(suiteId);
       if (!registered) {
         missing("未登记该校验集");
       }
       const layout = getLayout(this.layouts, registered.suite.layout);
-      const report = qualify(registered.suite, registered.summary, layout, kernel, this.budget);
+      const report = qualify(registered.suite, registered.summary, layout, kernel, this.budget, devices);
       const current = this.reports.get(report.certificate);
       return {
         result: { data: current ?? report, replay: Boolean(current) },
@@ -248,6 +455,16 @@ export class Workbench {
         return { result: { data: prior, replay: true } };
       }
       getLayout(this.layouts, input.layout);
+      if (input.scope !== undefined) {
+        const scope = this.scopes.get(id(input.scope, "scope"));
+        if (!scope) {
+          missing("未登记该主管投产范围");
+        }
+        if (!scope.approved || layoutKey(scope.layout) !== layoutKey(input.layout)
+            || scope.certificate !== input.certificate) {
+          conflict("投产范围与发布的版式或加权证据不匹配");
+        }
+      }
       const report = this.reports.get(input.certificate);
       const release = activate(history.at(-1), input, report, this.budget);
       return { result: { data: release, replay: false }, event: { type: "release", release } };
@@ -262,11 +479,12 @@ export class Workbench {
   }
 
   profile(value: unknown) {
-    const request = object(value, "profile", ["layout", "pages"]);
+    const request = object(value, "profile", ["layout", "pages", "devices"]);
     const layout = readRef(request.layout);
     const pages = readPages(request.pages);
+    const devices = request.devices === undefined ? undefined : normalizeDevices(request.devices, this.budget);
     this.refresh();
-    return profile(getLayout(this.layouts, layout), pages, this.budget);
+    return profile(getLayout(this.layouts, layout), pages, this.budget, devices);
   }
 
   submit(value: unknown): Registration<RunHeader> {
